@@ -1,4 +1,3 @@
-
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "nuvi-vault-bot",
@@ -10,7 +9,8 @@
   },
   "vars": {
     "ADMIN_ID": "6449201137",
-    "BOT_USERNAME": "Premiumfilesshare_bot"
+    "BOT_USERNAME": "Premiumfilesshare_bot",
+    "STORAGE_CHANNEL_ID": "-1005735019128"
   },
   "d1_databases": [
     {
