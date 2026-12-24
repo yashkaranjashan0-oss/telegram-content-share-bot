@@ -10,8 +10,8 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "telegram-content-db",
-      "database_id": "PASTE_YOUR_D1_DATABASE_ID_HERE"
+      "database_name": "nuvi-vault-db",
+      "database_id": "023bc4f1-80dd-4d14-8419-1cb849ca3afe"
     }
   ]
 }
