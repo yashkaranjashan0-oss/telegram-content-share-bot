@@ -1,4 +1,5 @@
 const API = "https://api.telegram.org";
+
 export default {
   async fetch(request, env) {
     if (request.method !== "POST") {
@@ -14,7 +15,7 @@ export default {
       "DB"
     ];
 
-    const missing = required.filter(key => !env[key]);
+    const missing = required.filter((key) => !env[key]);
 
     if (missing.length) {
       console.error("Missing configuration:", missing.join(", "));
@@ -120,7 +121,8 @@ async function handleMessage(msg, env) {
 
     const item = await env.DB.prepare(
       `SELECT storage_chat_id, storage_message_id
-       FROM shared_content WHERE code = ?`
+       FROM shared_content
+       WHERE code = ?`
     ).bind(code).first();
 
     if (!item) {
@@ -131,7 +133,7 @@ async function handleMessage(msg, env) {
       "DELETE FROM shared_content WHERE code = ?"
     ).bind(code).run();
 
-    if (!deleted.meta.changes) {
+    if (!deleted.meta?.changes) {
       return sendMessage(env, chatId, "❌ Link not found.");
     }
 
@@ -164,7 +166,7 @@ async function handleMessage(msg, env) {
     );
   }
 
-  // SAVE CONTENT TO PRIVATE TELEGRAM CHANNEL
+  // COPY CONTENT TO PRIVATE TELEGRAM STORAGE CHANNEL
   const code = generateCode();
 
   const copied = await telegram(env, "copyMessage", {
@@ -185,7 +187,7 @@ async function handleMessage(msg, env) {
 
   const storageMessageId = copied.result.message_id;
 
-  // SAVE ONLY METADATA TO D1
+  // SAVE METADATA TO D1
   try {
     await env.DB.prepare(
       `INSERT INTO shared_content
@@ -204,7 +206,7 @@ async function handleMessage(msg, env) {
   } catch (error) {
     console.error("D1 insert failed:", error);
 
-    // CLEAN UP COPIED MESSAGE IF DATABASE SAVE FAILS
+    // DELETE COPIED MESSAGE IF DATABASE SAVE FAILS
     try {
       await telegram(env, "deleteMessage", {
         chat_id: env.STORAGE_CHANNEL_ID,
@@ -221,21 +223,16 @@ async function handleMessage(msg, env) {
     );
   }
 
-  const link =
-    `https://t.me/${env.BOT_USERNAME}?start=${code}`;
+  const botUsername = String(env.BOT_USERNAME).replace(/^@/, "");
+  const link = `https://t.me/${botUsername}?start=${encodeURIComponent(code)}`;
 
+  // CLICKABLE DOWNLOAD LINK
   return sendMessage(
     env,
     chatId,
-    `✅ Content saved successfully!\n\n🔗 Share Link:\n${link}`,
-    {
-      inline_keyboard: [[
-        {
-          text: "🔗 Open Share Link",
-          url: link
-        }
-      ]]
-    }
+    `✅ Content saved successfully!\n\n📥 <a href="${link}">Click Here to Download</a>`,
+    null,
+    "HTML"
   );
 }
 
@@ -310,11 +307,18 @@ function generateCode() {
   const bytes = crypto.getRandomValues(new Uint8Array(9));
 
   return Array.from(bytes)
-    .map(byte => byte.toString(16).padStart(2, "0"))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
 }
 
-async function sendMessage(env, chatId, text, replyMarkup) {
+// SEND TELEGRAM MESSAGE
+async function sendMessage(
+  env,
+  chatId,
+  text,
+  replyMarkup,
+  parseMode
+) {
   const payload = {
     chat_id: chatId,
     text
@@ -322,6 +326,10 @@ async function sendMessage(env, chatId, text, replyMarkup) {
 
   if (replyMarkup) {
     payload.reply_markup = replyMarkup;
+  }
+
+  if (parseMode) {
+    payload.parse_mode = parseMode;
   }
 
   const result = await telegram(env, "sendMessage", payload);
@@ -335,6 +343,7 @@ async function sendMessage(env, chatId, text, replyMarkup) {
   return result;
 }
 
+// TELEGRAM API HELPER
 async function telegram(env, method, payload) {
   const response = await fetch(
     `${API}/bot${env.BOT_TOKEN}/${method}`,
