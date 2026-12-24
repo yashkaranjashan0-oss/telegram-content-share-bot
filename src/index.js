@@ -1,28 +1,32 @@
-
-const TELEGRAM_API = "https://api.telegram.org";
+const API = "https://api.telegram.org";
 
 export default {
   async fetch(request, env) {
-    if (request.method === "GET") {
-      return new Response("NUVI VAULT BOT is running.");
-    }
-
     if (request.method !== "POST") {
-      return new Response("Method not allowed", { status: 405 });
+      return new Response("NUVI VAULT BOT RUNNING");
     }
 
-    if (!env.BOT_TOKEN || !env.DB || !env.BOT_USERNAME) {
-      return new Response("Missing environment configuration", { status: 500 });
+    if (
+      !env.BOT_TOKEN ||
+      !env.BOT_USERNAME ||
+      !env.ADMIN_ID ||
+      !env.STORAGE_CHANNEL_ID ||
+      !env.DB ||
+      !env.WEBHOOK_SECRET
+    ) {
+      return new Response("Missing configuration", { status: 500 });
     }
 
-    if (env.WEBHOOK_SECRET) {
-      const secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
-      if (secret !== env.WEBHOOK_SECRET) {
-        return new Response("Unauthorized", { status: 401 });
-      }
+    const secret = request.headers.get(
+      "X-Telegram-Bot-Api-Secret-Token"
+    );
+
+    if (secret !== env.WEBHOOK_SECRET) {
+      return new Response("Unauthorized", { status: 401 });
     }
 
     let update;
+
     try {
       update = await request.json();
     } catch {
@@ -30,24 +34,30 @@ export default {
     }
 
     if (update.message) {
-      await handleMessage(update.message, env);
+      try {
+        await handleMessage(update.message, env);
+      } catch (error) {
+        console.error("Bot error:", error);
+      }
     }
 
     return new Response("OK");
   }
 };
 
-async function handleMessage(message, env) {
-  const chatId = message.chat.id;
-  const userId = message.from?.id;
-  const text = message.text?.trim() || "";
+async function handleMessage(msg, env) {
+  const chatId = msg.chat.id;
+  const userId = msg.from?.id;
+  const text = msg.text?.trim() || "";
 
   if (text.startsWith("/start")) {
     const code = text.split(/\s+/)[1];
 
     if (!code) {
-      return sendMessage(env, chatId,
-        "👋 Welcome to NUVI VAULT!\n\nSend me text, links, photos, videos or files to create a share link."
+      return sendMessage(
+        env,
+        chatId,
+        "👋 Welcome to NUVI VAULT!\n\nSend a share link to receive its content."
       );
     }
 
@@ -55,158 +65,196 @@ async function handleMessage(message, env) {
   }
 
   if (text === "/stats") {
+    if (String(userId) !== String(env.ADMIN_ID)) {
+      return sendMessage(env, chatId, "⛔ Admin only.");
+    }
+
     const result = await env.DB.prepare(
       "SELECT COUNT(*) AS total FROM shared_content"
     ).first();
 
-    return sendMessage(env, chatId,
-      `📊 Total shared links: ${result?.total || 0}`
+    return sendMessage(
+      env,
+      chatId,
+      `📊 Total Share Links: ${result?.total || 0}`
     );
   }
 
-  if (!env.ADMIN_ID || String(userId) !== String(env.ADMIN_ID)) {
-    return sendMessage(env, chatId, "⛔ Only the bot admin can create share links.");
-  }
-
   if (text.startsWith("/delete ")) {
-    const code = text.split(/\s+/)[1];
-
-    if (!code) {
-      return sendMessage(env, chatId, "Usage: /delete CODE");
+    if (String(userId) !== String(env.ADMIN_ID)) {
+      return sendMessage(env, chatId, "⛔ Admin only.");
     }
+
+    const code = text.split(/\s+/)[1];
 
     const result = await env.DB.prepare(
       "DELETE FROM shared_content WHERE code = ?"
     ).bind(code).run();
 
-    return sendMessage(env, chatId,
+    return sendMessage(
+      env,
+      chatId,
       result.meta.changes
         ? "✅ Share link deleted."
         : "❌ Link not found."
     );
   }
 
-  const code = generateCode();
-  let contentType;
-  let content = null;
-  let fileId = null;
-  let caption = message.caption || null;
-
-  if (message.photo) {
-    contentType = "photo";
-    fileId = message.photo[message.photo.length - 1].file_id;
-  } else if (message.video) {
-    contentType = "video";
-    fileId = message.video.file_id;
-  } else if (message.document) {
-    contentType = "document";
-    fileId = message.document.file_id;
-  } else if (message.audio) {
-    contentType = "audio";
-    fileId = message.audio.file_id;
-  } else if (message.voice) {
-    contentType = "voice";
-    fileId = message.voice.file_id;
-  } else if (message.video_note) {
-    contentType = "video_note";
-    fileId = message.video_note.file_id;
-  } else if (message.animation) {
-    contentType = "animation";
-    fileId = message.animation.file_id;
-  } else if (message.sticker) {
-    contentType = "sticker";
-    fileId = message.sticker.file_id;
-  } else if (message.text && !text.startsWith("/")) {
-    contentType = "text";
-    content = text;
-  } else {
-    return sendMessage(env, chatId,
-      "❌ Unsupported message. Send text, link, photo, video or file."
+  if (String(userId) !== String(env.ADMIN_ID)) {
+    return sendMessage(
+      env,
+      chatId,
+      "⛔ Only the admin can create share links."
     );
   }
+
+  if (!isSupportedMessage(msg)) {
+    return sendMessage(
+      env,
+      chatId,
+      "❌ Send text, photo, video, document, audio, voice, sticker or animation."
+    );
+  }
+
+  const code = generateCode();
+
+  // Copy the original message into the private storage channel.
+  const copied = await telegram(env, "copyMessage", {
+    chat_id: env.STORAGE_CHANNEL_ID,
+    from_chat_id: chatId,
+    message_id: msg.message_id
+  });
+
+  if (!copied.ok) {
+    console.error("Storage copy failed:", copied.description);
+
+    return sendMessage(
+      env,
+      chatId,
+      "❌ Could not save to storage channel. Check bot admin permissions."
+    );
+  }
+
+  const storageMessageId = copied.result.message_id;
 
   try {
     await env.DB.prepare(
       `INSERT INTO shared_content
-       (code, content_type, content, file_id, caption, created_by)
-       VALUES (?, ?, ?, ?, ?, ?)`
+       (code, content_type, content, file_id, caption,
+        created_by, storage_chat_id, storage_message_id)
+       VALUES (?, ?, NULL, NULL, ?, ?, ?, ?)`
     ).bind(
       code,
-      contentType,
-      content,
-      fileId,
-      caption,
-      String(userId)
+      getContentType(msg),
+      msg.caption || null,
+      String(userId),
+      String(env.STORAGE_CHANNEL_ID),
+      storageMessageId
     ).run();
-
-    const link = `https://t.me/${env.BOT_USERNAME}?start=${code}`;
-
-    return sendMessage(env, chatId,
-      `✅ Your share link is ready!\n\n${link}`,
-      {
-        inline_keyboard: [[
-          { text: "🔗 Open Share Link", url: link }
-        ]]
-      }
-    );
   } catch (error) {
-    console.error("Save error:", error);
-    return sendMessage(env, chatId, "❌ Could not save content. Please try again.");
+    console.error("Database save failed:", error);
+
+    // Remove the copied message if database insertion fails.
+    await telegram(env, "deleteMessage", {
+      chat_id: env.STORAGE_CHANNEL_ID,
+      message_id: storageMessageId
+    });
+
+    return sendMessage(
+      env,
+      chatId,
+      "❌ Database error. Content was not saved."
+    );
   }
+
+  const link = `https://t.me/${env.BOT_USERNAME}?start=${code}`;
+
+  return sendMessage(
+    env,
+    chatId,
+    `✅ Content saved successfully!\n\n🔗 Share Link:\n${link}`,
+    {
+      inline_keyboard: [[
+        { text: "🔗 Open Share Link", url: link }
+      ]]
+    }
+  );
 }
 
 async function deliverContent(env, chatId, code) {
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(code)) {
+    return sendMessage(env, chatId, "❌ Invalid share code.");
+  }
+
   const item = await env.DB.prepare(
-    "SELECT * FROM shared_content WHERE code = ?"
+    `SELECT storage_chat_id, storage_message_id
+     FROM shared_content WHERE code = ?`
   ).bind(code).first();
 
   if (!item) {
-    return sendMessage(env, chatId, "❌ This share link is invalid or deleted.");
+    return sendMessage(
+      env,
+      chatId,
+      "❌ Share link not found or deleted."
+    );
   }
 
-  if (item.content_type === "text") {
-    return sendMessage(env, chatId, item.content || "");
-  }
-
-  const methods = {
-    photo: "sendPhoto",
-    video: "sendVideo",
-    document: "sendDocument",
-    audio: "sendAudio",
-    voice: "sendVoice",
-    video_note: "sendVideoNote",
-    animation: "sendAnimation",
-    sticker: "sendSticker"
-  };
-
-  const method = methods[item.content_type];
-  if (!method || !item.file_id) {
-    return sendMessage(env, chatId, "❌ This content cannot be delivered.");
-  }
-
-  const payload = {
+  const result = await telegram(env, "copyMessage", {
     chat_id: chatId,
-    [item.content_type === "photo" ? "photo" : item.content_type]: item.file_id
-  };
+    from_chat_id: item.storage_chat_id,
+    message_id: item.storage_message_id
+  });
 
-  if (item.caption && !["sticker", "video_note"].includes(item.content_type)) {
-    payload.caption = item.caption;
+  if (!result.ok) {
+    console.error("Delivery failed:", result.description);
+
+    return sendMessage(
+      env,
+      chatId,
+      "❌ Could not deliver content. Please contact admin."
+    );
   }
+}
 
-  const response = await telegram(env, method, payload);
+function isSupportedMessage(msg) {
+  return Boolean(
+    msg.text ||
+    msg.photo ||
+    msg.video ||
+    msg.document ||
+    msg.audio ||
+    msg.voice ||
+    msg.video_note ||
+    msg.animation ||
+    msg.sticker
+  );
+}
 
-  if (!response.ok) {
-    console.error("Telegram delivery error:", response.description);
-    return sendMessage(env, chatId, "❌ Could not send this content.");
-  }
+function getContentType(msg) {
+  if (msg.photo) return "photo";
+  if (msg.video) return "video";
+  if (msg.document) return "document";
+  if (msg.audio) return "audio";
+  if (msg.voice) return "voice";
+  if (msg.video_note) return "video_note";
+  if (msg.animation) return "animation";
+  if (msg.sticker) return "sticker";
+  return "text";
 }
 
 function generateCode() {
-  return crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+  const bytes = crypto.getRandomValues(new Uint8Array(9));
+
+  return Array.from(bytes)
+    .map(byte => byte.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 async function sendMessage(env, chatId, text, replyMarkup) {
-  const payload = { chat_id: chatId, text };
+  const payload = {
+    chat_id: chatId,
+    text
+  };
 
   if (replyMarkup) {
     payload.reply_markup = replyMarkup;
@@ -217,10 +265,12 @@ async function sendMessage(env, chatId, text, replyMarkup) {
 
 async function telegram(env, method, payload) {
   const response = await fetch(
-    `${TELEGRAM_API}/bot${env.BOT_TOKEN}/${method}`,
+    `${API}/bot${env.BOT_TOKEN}/${method}`,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json"
+      },
       body: JSON.stringify(payload)
     }
   );
