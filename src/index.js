@@ -228,12 +228,12 @@ async function handleMessage(msg, env) {
 
   // CLICKABLE DOWNLOAD LINK
   return sendMessage(
-    env,
-    chatId,
-    `✅ Content saved successfully!\n\n📥 <a href="${link}">Click Here to Download</a>`,
-    null,
-    "HTML"
-  );
+  env,
+  chatId,
+  `📥 <a href="${link}">Click Here to Download</a>`,
+  null,
+  "HTML"
+);
 }
 
 // DELIVER CONTENT FROM PRIVATE STORAGE CHANNEL
