@@ -1,310 +1,229 @@
 
-const API = "https://api.telegram.org";
+const TELEGRAM_API = "https://api.telegram.org";
 
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-
-    if (request.method === "GET" && url.pathname === "/") {
-      return new Response("Telegram Content Bot is running!");
+    if (request.method === "GET") {
+      return new Response("NUVI VAULT BOT is running.");
     }
 
-    if (
-      request.method !== "POST" ||
-      url.pathname !== "/telegram-webhook"
-    ) {
-      return new Response("Not found", { status: 404 });
+    if (request.method !== "POST") {
+      return new Response("Method not allowed", { status: 405 });
     }
 
-    const secret = request.headers.get(
-      "X-Telegram-Bot-Api-Secret-Token"
-    );
+    if (!env.BOT_TOKEN || !env.DB || !env.BOT_USERNAME) {
+      return new Response("Missing environment configuration", { status: 500 });
+    }
 
-    if (
-      !env.WEBHOOK_SECRET ||
-      secret !== env.WEBHOOK_SECRET
-    ) {
-      return new Response("Unauthorized", { status: 401 });
+    if (env.WEBHOOK_SECRET) {
+      const secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
+      if (secret !== env.WEBHOOK_SECRET) {
+        return new Response("Unauthorized", { status: 401 });
+      }
     }
 
     let update;
-
     try {
       update = await request.json();
     } catch {
-      return new Response("Bad JSON", { status: 400 });
+      return new Response("Invalid JSON", { status: 400 });
     }
 
-    try {
-      if (update.message) {
-        await handleMessage(update.message, env);
-      }
-    } catch (error) {
-      console.error(
-        "Update failed:",
-        error?.message || "Unknown error"
-      );
+    if (update.message) {
+      await handleMessage(update.message, env);
     }
 
     return new Response("OK");
-  },
+  }
 };
 
 async function handleMessage(message, env) {
-  const chatId = message.chat?.id;
+  const chatId = message.chat.id;
   const userId = message.from?.id;
+  const text = message.text?.trim() || "";
 
-  if (!chatId || !userId) return;
-
-  // Admin verification
-  if (String(userId) === String(env.ADMIN_ID)) {
-    await handleAdminMessage(message, env);
-    return;
-  }
-
-  // User sharing link handling
-  if (
-    message.chat.type === "private" &&
-    message.text?.startsWith("/start")
-  ) {
-    const parts = message.text.trim().split(/\s+/);
-    const code = parts[1];
+  if (text.startsWith("/start")) {
+    const code = text.split(/\s+/)[1];
 
     if (!code) {
-      await sendMessage(
-        env,
-        chatId,
-        "Welcome! Content receive karne ke liye sharing link open karein."
-      );
-      return;
-    }
-
-    if (!/^[A-Za-z0-9_-]{6,40}$/.test(code)) {
-      await sendMessage(env, chatId, "Invalid sharing link.");
-      return;
-    }
-
-    const item = await env.DB.prepare(
-      `SELECT source_chat_id, source_message_id
-       FROM contents WHERE code = ?`
-    ).bind(code).first();
-
-    if (!item) {
-      await sendMessage(
-        env,
-        chatId,
-        "Ye link invalid hai ya content delete ho chuka hai."
-      );
-      return;
-    }
-
-    const result = await telegram(env, "copyMessage", {
-      chat_id: chatId,
-      from_chat_id: item.source_chat_id,
-      message_id: item.source_message_id,
-    });
-
-    if (result.ok) {
-      await env.DB.prepare(
-        "UPDATE contents SET views = views + 1 WHERE code = ?"
-      ).bind(code).run();
-    } else {
-      await sendMessage(
-        env,
-        chatId,
-        "Content deliver nahi ho paya. Admin se contact karein."
+      return sendMessage(env, chatId,
+        "👋 Welcome to NUVI VAULT!\n\nSend me text, links, photos, videos or files to create a share link."
       );
     }
 
-    return;
-  }
-
-  await sendMessage(
-    env,
-    chatId,
-    "Content lene ke liye sharing link open karein."
-  );
-}
-
-// Admin functions
-async function handleAdminMessage(message, env) {
-  const chatId = message.chat.id;
-  const text = message.text || "";
-
-  if (message.chat.type !== "private") {
-    await sendMessage(
-      env,
-      chatId,
-      "Bot ko private chat mein use karein."
-    );
-    return;
-  }
-
-  if (
-    text.startsWith("/start") ||
-    text.startsWith("/help")
-  ) {
-    await sendMessage(
-      env,
-      chatId,
-      "🤖 Content Sharing Bot\n\n" +
-      "Commands:\n" +
-      "/start - Start bot\n" +
-      "/help - Help\n" +
-      "/stats - Bot statistics\n" +
-      "/delete CODE - Delete content\n\n" +
-      "Photo, video, PDF, document, audio, sticker ya text bhejein. Bot sharing link bana dega."
-    );
-    return;
+    return deliverContent(env, chatId, code);
   }
 
   if (text === "/stats") {
-    const stats = await env.DB.prepare(
-      `SELECT COUNT(*) AS total,
-       COALESCE(SUM(views), 0) AS downloads
-       FROM contents`
+    const result = await env.DB.prepare(
+      "SELECT COUNT(*) AS total FROM shared_content"
     ).first();
 
-    await sendMessage(
-      env,
-      chatId,
-      `📊 Bot Statistics\n\n` +
-      `Total links: ${stats.total}\n` +
-      `Successful deliveries: ${stats.downloads}`
+    return sendMessage(env, chatId,
+      `📊 Total shared links: ${result?.total || 0}`
     );
-    return;
   }
 
-  if (text.startsWith("/delete")) {
-    const code = text.trim().split(/\s+/)[1];
+  if (!env.ADMIN_ID || String(userId) !== String(env.ADMIN_ID)) {
+    return sendMessage(env, chatId, "⛔ Only the bot admin can create share links.");
+  }
+
+  if (text.startsWith("/delete ")) {
+    const code = text.split(/\s+/)[1];
 
     if (!code) {
-      await sendMessage(
-        env,
-        chatId,
-        "Use: /delete CONTENT_CODE"
-      );
-      return;
+      return sendMessage(env, chatId, "Usage: /delete CODE");
     }
 
     const result = await env.DB.prepare(
-      "DELETE FROM contents WHERE code = ?"
+      "DELETE FROM shared_content WHERE code = ?"
     ).bind(code).run();
 
-    await sendMessage(
-      env,
-      chatId,
+    return sendMessage(env, chatId,
       result.meta.changes
-        ? `✅ Deleted: ${code}`
-        : "Content code nahi mila."
+        ? "✅ Share link deleted."
+        : "❌ Link not found."
     );
-
-    return;
   }
 
-  // Supported Telegram content types
-  const supported =
-    Boolean(message.text) ||
-    Boolean(message.photo) ||
-    Boolean(message.video) ||
-    Boolean(message.document) ||
-    Boolean(message.audio) ||
-    Boolean(message.voice) ||
-    Boolean(message.video_note) ||
-    Boolean(message.animation) ||
-    Boolean(message.sticker);
+  const code = generateCode();
+  let contentType;
+  let content = null;
+  let fileId = null;
+  let caption = message.caption || null;
 
-  if (!supported) {
-    await sendMessage(
-      env,
-      chatId,
-      "Unsupported content type."
+  if (message.photo) {
+    contentType = "photo";
+    fileId = message.photo[message.photo.length - 1].file_id;
+  } else if (message.video) {
+    contentType = "video";
+    fileId = message.video.file_id;
+  } else if (message.document) {
+    contentType = "document";
+    fileId = message.document.file_id;
+  } else if (message.audio) {
+    contentType = "audio";
+    fileId = message.audio.file_id;
+  } else if (message.voice) {
+    contentType = "voice";
+    fileId = message.voice.file_id;
+  } else if (message.video_note) {
+    contentType = "video_note";
+    fileId = message.video_note.file_id;
+  } else if (message.animation) {
+    contentType = "animation";
+    fileId = message.animation.file_id;
+  } else if (message.sticker) {
+    contentType = "sticker";
+    fileId = message.sticker.file_id;
+  } else if (message.text && !text.startsWith("/")) {
+    contentType = "text";
+    content = text;
+  } else {
+    return sendMessage(env, chatId,
+      "❌ Unsupported message. Send text, link, photo, video or file."
     );
-    return;
   }
 
-  const code = await createContentRecord(message, env);
+  try {
+    await env.DB.prepare(
+      `INSERT INTO shared_content
+       (code, content_type, content, file_id, caption, created_by)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).bind(
+      code,
+      contentType,
+      content,
+      fileId,
+      caption,
+      String(userId)
+    ).run();
 
-  const username = env.BOT_USERNAME.replace(/^@/, "");
-  const shareUrl =
-    `https://t.me/${username}?start=${code}`;
+    const link = `https://t.me/${env.BOT_USERNAME}?start=${code}`;
 
-  await sendMessage(
-    env,
-    chatId,
-    `✅ Your sharing link is ready!\n\n${shareUrl}\n\n` +
-    `Code: ${code}\n\n` +
-    `Share this link with anyone.`,
-    { disable_web_page_preview: true }
-  );
+    return sendMessage(env, chatId,
+      `✅ Your share link is ready!\n\n${link}`,
+      {
+        inline_keyboard: [[
+          { text: "🔗 Open Share Link", url: link }
+        ]]
+      }
+    );
+  } catch (error) {
+    console.error("Save error:", error);
+    return sendMessage(env, chatId, "❌ Could not save content. Please try again.");
+  }
 }
 
-// Save content reference in D1
-async function createContentRecord(message, env) {
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const code = randomCode();
+async function deliverContent(env, chatId, code) {
+  const item = await env.DB.prepare(
+    "SELECT * FROM shared_content WHERE code = ?"
+  ).bind(code).first();
 
-    try {
-      await env.DB.prepare(
-        `INSERT INTO contents
-        (code, source_chat_id, source_message_id, created_at, views)
-        VALUES (?, ?, ?, ?, 0)`
-      ).bind(
-        code,
-        message.chat.id,
-        message.message_id,
-        new Date().toISOString()
-      ).run();
-
-      return code;
-    } catch (error) {
-      if (attempt === 3) throw error;
-    }
+  if (!item) {
+    return sendMessage(env, chatId, "❌ This share link is invalid or deleted.");
   }
 
-  throw new Error("Unable to create content code");
-}
+  if (item.content_type === "text") {
+    return sendMessage(env, chatId, item.content || "");
+  }
 
-// Generate unique random code
-function randomCode() {
-  const bytes = new Uint8Array(9);
-  crypto.getRandomValues(bytes);
+  const methods = {
+    photo: "sendPhoto",
+    video: "sendVideo",
+    document: "sendDocument",
+    audio: "sendAudio",
+    voice: "sendVoice",
+    video_note: "sendVideoNote",
+    animation: "sendAnimation",
+    sticker: "sendSticker"
+  };
 
-  return Array.from(bytes, byte =>
-    byte.toString(16).padStart(2, "0")
-  ).join("");
-}
+  const method = methods[item.content_type];
+  if (!method || !item.file_id) {
+    return sendMessage(env, chatId, "❌ This content cannot be delivered.");
+  }
 
-// Send Telegram message
-async function sendMessage(env, chatId, text, extra = {}) {
-  return telegram(env, "sendMessage", {
+  const payload = {
     chat_id: chatId,
-    text,
-    ...extra,
-  });
+    [item.content_type === "photo" ? "photo" : item.content_type]: item.file_id
+  };
+
+  if (item.caption && !["sticker", "video_note"].includes(item.content_type)) {
+    payload.caption = item.caption;
+  }
+
+  const response = await telegram(env, method, payload);
+
+  if (!response.ok) {
+    console.error("Telegram delivery error:", response.description);
+    return sendMessage(env, chatId, "❌ Could not send this content.");
+  }
 }
 
-// Telegram API request
+function generateCode() {
+  return crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+}
+
+async function sendMessage(env, chatId, text, replyMarkup) {
+  const payload = { chat_id: chatId, text };
+
+  if (replyMarkup) {
+    payload.reply_markup = replyMarkup;
+  }
+
+  return telegram(env, "sendMessage", payload);
+}
+
 async function telegram(env, method, payload) {
   const response = await fetch(
-    `${API}/bot${env.BOT_TOKEN}/${method}`,
+    `${TELEGRAM_API}/bot${env.BOT_TOKEN}/${method}`,
     {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
     }
   );
 
-  const data = await response.json();
-
-  if (!response.ok || !data.ok) {
-    console.error(
-      `Telegram ${method} failed:`,
-      data.description || response.status
-    );
-  }
-
-  return data;
+  return response.json();
 }
