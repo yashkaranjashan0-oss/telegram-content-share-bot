@@ -1,0 +1,17 @@
+
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "telegram-content-share-bot",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-24",
+  "observability": {
+    "enabled": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "telegram-content-db",
+      "database_id": "PASTE_YOUR_D1_DATABASE_ID_HERE"
+    }
+  ]
+}
