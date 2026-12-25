@@ -4,14 +4,21 @@
   "main": "src/index.js",
   "compatibility_date": "2026-12-24",
   "preview_urls": true,
+
   "observability": {
     "enabled": true
   },
+
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
+
   "vars": {
     "ADMIN_ID": "6449201137",
     "BOT_USERNAME": "Premiumfilesshare_bot",
     "STORAGE_CHANNEL_ID": "-1005735019128"
   },
+
   "d1_databases": [
     {
       "binding": "DB",
