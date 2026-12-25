@@ -1,4 +1,5 @@
 const API = "https://api.telegram.org";
+const AUTO_DELETE_SECONDS = 120;
 
 export default {
   async fetch(request, env) {
@@ -61,6 +62,11 @@ export default {
     }
 
     return new Response("OK");
+  },
+
+  // RUNS AUTOMATICALLY THROUGH CLOUDFLARE CRON
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(processAutoDeletes(env));
   }
 };
 
@@ -71,7 +77,6 @@ async function handleMessage(msg, env) {
 
   if (!userId) return;
 
-  // START COMMAND
   const startMatch = text.match(
     /^\/start(?:@\w+)?(?:\s+([a-zA-Z0-9_-]{1,64}))?$/
   );
@@ -166,7 +171,6 @@ async function handleMessage(msg, env) {
     );
   }
 
-  // COPY CONTENT TO PRIVATE TELEGRAM STORAGE CHANNEL
   const code = generateCode();
 
   const copied = await telegram(env, "copyMessage", {
@@ -181,13 +185,12 @@ async function handleMessage(msg, env) {
     return sendMessage(
       env,
       chatId,
-      "❌ Could not save content. Check that the bot is an administrator in the storage channel with permission to post messages."
+      "❌ Could not save content. Check that the bot is an administrator in the storage channel."
     );
   }
 
   const storageMessageId = copied.result.message_id;
 
-  // SAVE METADATA TO D1
   try {
     await env.DB.prepare(
       `INSERT INTO shared_content
@@ -206,7 +209,6 @@ async function handleMessage(msg, env) {
   } catch (error) {
     console.error("D1 insert failed:", error);
 
-    // DELETE COPIED MESSAGE IF DATABASE SAVE FAILS
     try {
       await telegram(env, "deleteMessage", {
         chat_id: env.STORAGE_CHANNEL_ID,
@@ -219,24 +221,23 @@ async function handleMessage(msg, env) {
     return sendMessage(
       env,
       chatId,
-      "❌ Database error. Content was not saved. Please check the D1 database and table schema."
+      "❌ Database error. Content was not saved."
     );
   }
 
   const botUsername = String(env.BOT_USERNAME).replace(/^@/, "");
   const link = `https://t.me/${botUsername}?start=${encodeURIComponent(code)}`;
 
-  // CLICKABLE DOWNLOAD LINK
   return sendMessage(
-  env,
-  chatId,
-  `📥 <a href="${link}">Click Here to Download</a>`,
-  null,
-  "HTML"
-);
+    env,
+    chatId,
+    `📥 <a href="${link}">Click Here to Download</a>`,
+    null,
+    "HTML"
+  );
 }
 
-// DELIVER CONTENT FROM PRIVATE STORAGE CHANNEL
+// DELIVER CONTENT + SCHEDULE AUTO DELETE
 async function deliverContent(env, chatId, code) {
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(code)) {
     return sendMessage(env, chatId, "❌ Invalid share code.");
@@ -256,13 +257,16 @@ async function deliverContent(env, chatId, code) {
     );
   }
 
+  // CREATE AUTO DELETE QUEUE TABLE IF NEEDED
+  await ensureAutoDeleteTable(env);
+
   const result = await telegram(env, "copyMessage", {
     chat_id: chatId,
     from_chat_id: item.storage_chat_id,
     message_id: item.storage_message_id
   });
 
-  if (!result.ok) {
+  if (!result.ok || !result.result?.message_id) {
     console.error("Delivery failed:", result.description);
 
     return sendMessage(
@@ -271,6 +275,125 @@ async function deliverContent(env, chatId, code) {
       "❌ Could not deliver content. Please contact admin."
     );
   }
+
+  const deliveredMessageId = result.result.message_id;
+
+  // SCHEDULE DELETION AFTER 120 SECONDS
+  try {
+    await env.DB.prepare(
+      `INSERT INTO auto_delete_queue
+       (chat_id, message_id, delete_at, attempts)
+       VALUES (?, ?, ?, 0)`
+    ).bind(
+      String(chatId),
+      deliveredMessageId,
+      Math.floor(Date.now() / 1000) + AUTO_DELETE_SECONDS
+    ).run();
+
+  } catch (error) {
+    console.error("Auto-delete scheduling failed:", error);
+
+    return sendMessage(
+      env,
+      chatId,
+      "⚠️ Content delivered, but automatic deletion could not be scheduled. Please contact admin."
+    );
+  }
+
+  return;
+}
+
+// CREATE AUTO DELETE TABLE
+async function ensureAutoDeleteTable(env) {
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS auto_delete_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat_id TEXT NOT NULL,
+      message_id INTEGER NOT NULL,
+      delete_at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0
+    )`
+  ).run();
+}
+
+// PROCESS EXPIRED MESSAGES
+async function processAutoDeletes(env) {
+  try {
+    await ensureAutoDeleteTable(env);
+
+    const now = Math.floor(Date.now() / 1000);
+
+    const jobs = await env.DB.prepare(
+      `SELECT id, chat_id, message_id
+       FROM auto_delete_queue
+       WHERE delete_at <= ?
+       ORDER BY delete_at ASC
+       LIMIT 100`
+    ).bind(now).all();
+
+    for (const job of jobs.results || []) {
+      try {
+        const result = await telegram(env, "deleteMessage", {
+          chat_id: job.chat_id,
+          message_id: job.message_id
+        });
+
+        if (result.ok) {
+          await removeDeleteJob(env, job.id);
+        } else {
+          await handleDeleteFailure(env, job, result.description);
+        }
+
+      } catch (error) {
+        console.error(
+          "Auto-delete failed:",
+          job.id,
+          error
+        );
+
+        await env.DB.prepare(
+          `UPDATE auto_delete_queue
+           SET attempts = attempts + 1,
+               delete_at = ?
+           WHERE id = ?`
+        ).bind(now + 60, job.id).run();
+      }
+    }
+
+  } catch (error) {
+    console.error("Auto-delete worker error:", error);
+  }
+}
+
+async function handleDeleteFailure(env, job, description) {
+  const message = String(description || "").toLowerCase();
+
+  // MESSAGE ALREADY DELETED OR NO LONGER EXISTS
+  if (
+    message.includes("message to delete not found") ||
+    message.includes("message can't be deleted") ||
+    message.includes("message identifier is not specified")
+  ) {
+    return removeDeleteJob(env, job.id);
+  }
+
+  console.error("Telegram delete error:", description);
+
+  await env.DB.prepare(
+    `UPDATE auto_delete_queue
+     SET attempts = attempts + 1,
+         delete_at = ?
+     WHERE id = ?`
+  ).bind(
+    Math.floor(Date.now() / 1000) + 60,
+    job.id
+  ).run();
+}
+
+async function removeDeleteJob(env, id) {
+  await env.DB.prepare(
+    "DELETE FROM auto_delete_queue WHERE id = ?"
+  ).bind(id).run();
 }
 
 function isAdmin(userId, env) {
@@ -311,7 +434,6 @@ function generateCode() {
     .join("");
 }
 
-// SEND TELEGRAM MESSAGE
 async function sendMessage(
   env,
   chatId,
@@ -343,7 +465,6 @@ async function sendMessage(
   return result;
 }
 
-// TELEGRAM API HELPER
 async function telegram(env, method, payload) {
   const response = await fetch(
     `${API}/bot${env.BOT_TOKEN}/${method}`,
